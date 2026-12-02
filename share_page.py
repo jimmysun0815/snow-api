@@ -52,6 +52,8 @@ ANDROID_CERT_SHA256 = os.getenv('ANDROID_CERT_SHA256', '')
 # 帖子 / 新闻 ID 只允许这些字符（UUID、数字 ID 都满足）。
 # ID 来自 URL，会进 PostgREST 过滤条件、og:url 和页面脚本，先在入口卡死。
 _ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+# 拼车 / 拼房的 id 是 uuid：不是 uuid 的直接 404（否则 PostgREST 回 400，页面变成 500）
+_UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
 
 # 分享页用到的列（刻意不含 contact_value / car_info / notes）
 CARPOOL_COLUMNS = (
@@ -87,6 +89,10 @@ def _js(value) -> str:
 
 def is_valid_id(item_id: str) -> bool:
     return bool(item_id) and bool(_ID_RE.match(item_id))
+
+
+def is_valid_uuid(item_id: str) -> bool:
+    return bool(item_id) and bool(_UUID_RE.match(item_id))
 
 
 def is_offline(post: dict) -> bool:
@@ -692,7 +698,7 @@ def _short_time(value) -> str:
 @share_bp.route('/share/carpool/<carpool_id>')
 def share_carpool(carpool_id: str):
     """拼车分享页面"""
-    if not is_valid_id(carpool_id):
+    if not is_valid_uuid(carpool_id):
         return _html_response(render_not_found_page('carpool'), 404)
 
     try:
@@ -785,7 +791,7 @@ def share_carpool(carpool_id: str):
 @share_bp.route('/share/accommodation/<accommodation_id>')
 def share_accommodation(accommodation_id: str):
     """拼房分享页面"""
-    if not is_valid_id(accommodation_id):
+    if not is_valid_uuid(accommodation_id):
         return _html_response(render_not_found_page('accommodation'), 404)
 
     try:

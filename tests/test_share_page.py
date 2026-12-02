@@ -118,7 +118,7 @@ assert html.count('<script>') == 1 and html.count('</script>') == 1
 
 # ---- URL 里的 ID 不合法：直接 404，不查库、不回显 ----
 calls = []
-for bad in ("abc'%3Balert(1)%2F%2F", 'a%22%3E%3Cscript%3E', 'x' * 65, 'id.eq.1,or'):
+for bad in ("abc'%3Balert(1)%2F%2F", 'a%22%3E%3Cscript%3E', 'x' * 65, 'id.eq.1,or', 'abc', '123'):
     code, html = get(f'/share/carpool/{bad}', {**BASE, 'carpool_posts': [carpool()]}, calls)
     assert code == 404, (bad, code)
     assert 'alert(1)' not in html and '<script>' not in html
