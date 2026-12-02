@@ -1,19 +1,28 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 分享页面渲染服务
 用于微信等社交平台分享时显示预览卡片
 
 页面会：
 1. 返回带有 Open Graph 标签的 HTML（微信爬虫抓取预览用）
-2. 自动尝试打开 App（如果已安装）
-3. 显示下载引导（如果未安装 App）
+2. 不登录、不装 App 也能看完整内容
+3. 用户点「打开逐风 App」按钮后才尝试唤起 App / 提示在浏览器打开
+
+安全 / 合规约定（改这个文件时请保持）：
+- 所有来自数据库或 URL 的文字，进 HTML 之前一律走 _e()（html.escape）；
+  进 <script> 的值一律走 _js()。不要直接用 f-string 拼用户内容。
+- 帖子被举报隐藏（is_reported）或已取消（cancelled）时不展示内容，返回「该信息已下线」。
+- 不查询、不展示联系方式（contact_value）和车辆信息（car_info）。
+- 微信外链规范：不强制「打开 App 看全文」、不做分享解锁 / 分享奖励；
+  「在浏览器打开」的提示只能在用户点了打开 App 按钮之后出现。
 """
 
 import os
+import re
+import json
 import requests
 from datetime import datetime
-from flask import Blueprint, Response
+from html import escape
+from flask import Blueprint, Response, jsonify
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -29,6 +38,64 @@ SUPABASE_SERVICE_KEY = os.getenv('SUPABASE_SERVICE_KEY')
 APP_STORE_URL = "https://apps.apple.com/app/%E9%80%90%E9%A3%8E/id6754859759"
 PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.snowresort.snow_resort_app"
 LOGO_URL = "https://steponsnow.com/assets/logo-1024x1024.jpg"
+
+# 分享页对外的地址前缀。必须和 App 里 ShareService._shareBaseUrl 的域名一致，
+# 这样 og:url、二维码、分享出去的链接是同一个地址。
+SHARE_BASE_URL = os.getenv('SHARE_BASE_URL', 'https://api.steponsnow.com').rstrip('/')
+
+# Universal Links / App Links
+IOS_APP_ID = "9W97UAQQ82.com.steponsnow.snowapp"
+ANDROID_PACKAGE = "com.snowresort.snow_resort_app"
+# Android 发布签名证书的 SHA-256 指纹（逗号分隔可填多个）。没配置时不提供 assetlinks.json。
+ANDROID_CERT_SHA256 = os.getenv('ANDROID_CERT_SHA256', '')
+
+# 帖子 / 新闻 ID 只允许这些字符（UUID、数字 ID 都满足）。
+# ID 来自 URL，会进 PostgREST 过滤条件、og:url 和页面脚本，先在入口卡死。
+_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+# 分享页用到的列（刻意不含 contact_value / car_info / notes）
+CARPOOL_COLUMNS = (
+    'id,user_id,resort_id,departure_location,destination_location,'
+    'departure_date,departure_time,return_date,seats_total,seats_available,'
+    'price_per_seat,currency,status,is_reported'
+)
+ACCOMMODATION_COLUMNS = (
+    'id,user_id,resort_id,accommodation_type,accommodation_name,'
+    'check_in_date,check_out_date,beds_total,beds_available,'
+    'price_per_bed,currency,status,is_reported'
+)
+
+
+def _e(value) -> str:
+    """HTML 转义（正文和属性值都适用）。None → 空字符串。"""
+    if value is None:
+        return ''
+    return escape(str(value), quote=True)
+
+
+def _js(value) -> str:
+    """把字符串变成可以安全放进 <script> 的 JS 字面量（带引号）。"""
+    return (
+        json.dumps('' if value is None else str(value))
+        .replace('<', '\\u003c')
+        .replace('>', '\\u003e')
+        .replace('&', '\\u0026')
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
+
+
+def is_valid_id(item_id: str) -> bool:
+    return bool(item_id) and bool(_ID_RE.match(item_id))
+
+
+def is_offline(post: dict) -> bool:
+    """帖子是否不该再对外展示：被举报隐藏，或发布者已取消。"""
+    return bool(post.get('is_reported')) or post.get('status') == 'cancelled'
+
+
+def _html_response(html: str, status: int = 200) -> Response:
+    return Response(html, status=status, mimetype='text/html; charset=utf-8')
 
 
 def supabase_get(table: str, select: str = "*", filters: dict = None):
@@ -56,16 +123,62 @@ def supabase_get(table: str, select: str = "*", filters: dict = None):
     if filters:
         params.update(filters)
     
-    print(f"🌐 Supabase REST API: GET {url}")
-    print(f"📋 查询参数: {params}")
+    response = requests.get(url, headers=headers, params=params, timeout=10)
     
-    response = requests.get(url, headers=headers, params=params)
-    
-    print(f"📡 响应状态码: {response.status_code}")
-    print(f"📊 响应内容: {response.text[:500]}")  # 只打印前500字符
+    # 只记状态码，不打印响应内容（里面是用户数据）
+    print(f"📡 Supabase GET {table}: {response.status_code}")
     
     response.raise_for_status()
     return response.json()
+
+
+def _lookup_resort_name(resort_id) -> str:
+    if not resort_id:
+        return "雪场"
+    resorts = supabase_get(
+        table='resorts',
+        select='name',
+        filters={'id': f"eq.{resort_id}"}
+    )
+    if resorts:
+        return resorts[0].get('name') or '雪场'
+    return "雪场"
+
+
+def _lookup_nickname(user_id):
+    """发布者昵称；查不到返回 None（不影响页面）。"""
+    if not user_id:
+        return None
+    try:
+        users = supabase_get(
+            table='user_profiles',
+            select='nickname',
+            filters={'user_id': f'eq.{user_id}'}
+        )
+        if users and users[0].get('nickname'):
+            return users[0]['nickname']
+    except Exception as e:
+        print(f"⚠️ 获取用户信息失败: {e}")
+    return None
+
+
+def _int(value, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _price_text(price, currency) -> str:
+    """'$30' / 'C$30'；没有价格返回空串。"""
+    try:
+        amount = float(price)
+    except (TypeError, ValueError):
+        return ''
+    if amount <= 0:
+        return ''
+    symbol = 'C$' if currency == 'CAD' else '$'
+    return f"{symbol}{int(amount)}"
 
 
 def render_share_page(
@@ -77,6 +190,9 @@ def render_share_page(
     status_text: str = None,
     status_color: str = "#10B981",
     type_label: str = None,
+    highlight_text: str = None,
+    highlight_muted: bool = False,
+    footnote: str = None,
 ) -> str:
     """
     渲染分享页面 HTML
@@ -90,11 +206,23 @@ def render_share_page(
         status_text: 状态文本（如"招募中"）
         status_color: 状态颜色
         type_label: 可选，覆盖左上角类型标签（如新闻页传雪场名，不传则用默认）
+        highlight_text: 可选，卡片里最醒目的一行（如"还剩 2 座"）
+        highlight_muted: highlight 用灰色（已满 / 已结束）
+        footnote: 可选，卡片底部的小字说明
+
+    所有文字参数传【原始文本】即可，这里统一转义；不要传拼好的 HTML。
     """
     
     # 构建 Deep Link
     app_scheme_url = f"steponsnow://{page_type}/{item_id}"
-    page_url = f"https://steponsnow.com/share/{page_type}/{item_id}"
+    page_url = f"{SHARE_BASE_URL}/share/{page_type}/{item_id}"
+
+    # 下面进模板的值全部先转义
+    title = _e(title)
+    description = _e(description)
+    page_url = _e(page_url)
+    if status_color not in ("#10B981", "#6B7280", "#EF4444"):
+        status_color = "#6B7280"
     
     # 构建详情 HTML（新闻类型第一行加 content-title 样式）
     detail_html = ""
@@ -102,8 +230,8 @@ def render_share_page(
         row_class = " info-row-title" if (page_type == "news" and i == 0) else ""
         detail_html += f'''
             <div class="info-row{row_class}">
-                <span class="info-icon">{icon}</span>
-                <span>{text}</span>
+                <span class="info-icon">{_e(icon)}</span>
+                <span>{_e(text)}</span>
             </div>
         '''
     
@@ -112,13 +240,20 @@ def render_share_page(
     if status_text:
         status_html = f'''
             <div class="status-badge" style="background: {status_color}20; color: {status_color};">
-                {status_text}
+                {_e(status_text)}
             </div>
         '''
+
+    highlight_html = ""
+    if highlight_text:
+        muted_class = " muted" if highlight_muted else ""
+        highlight_html = f'<div class="highlight{muted_class}">{_e(highlight_text)}</div>'
+
+    footnote_html = f'<div class="footnote">{_e(footnote)}</div>' if footnote else ""
     
     type_map = {"carpool": "拼车信息", "accommodation": "拼房信息", "news": "雪场新闻"}
     type_text = type_label if type_label is not None else type_map.get(page_type, "详情")
-    content_type_html = f'<div class="content-type"><span>{type_text}</span></div>' if type_text else ''
+    content_type_html = f'<div class="content-type"><span>{_e(type_text)}</span></div>' if type_text else ''
 
     html = f'''<!DOCTYPE html>
 <html lang="zh-CN">
@@ -225,6 +360,30 @@ def render_share_page(
             line-height: 1.4;
         }}
         
+        .highlight {{
+            font-size: 28px;
+            font-weight: 800;
+            color: #10B981;
+            background: rgba(16, 185, 129, 0.12);
+            border-radius: 12px;
+            padding: 14px 16px;
+            margin-bottom: 14px;
+            text-align: center;
+        }}
+
+        .highlight.muted {{
+            color: #9CA3AF;
+            background: rgba(156, 163, 175, 0.12);
+        }}
+
+        .footnote {{
+            margin-top: 14px;
+            font-size: 13px;
+            color: rgba(255, 255, 255, 0.55);
+            text-align: center;
+            line-height: 1.5;
+        }}
+
         .content-info {{
             background: rgba(0, 0, 0, 0.2);
             border-radius: 12px;
@@ -363,19 +522,23 @@ def render_share_page(
                 {status_html}
             </div>
             
+            {highlight_html}
+
             <div class="content-info">
                 {detail_html}
             </div>
+
+            {footnote_html}
             
             <a href="javascript:void(0)" class="open-app-btn" id="open-app-btn" onclick="openApp()">
-                <span>在 App 中查看详情</span>
+                <span>打开逐风 App</span>
             </a>
         </div>
         
+        <!-- 微信里不能直接唤起 App：只有用户点了上面的按钮之后才显示这段提示 -->
         <div id="wechat-tip" class="wechat-tip" style="display: none;">
-            点击右上角 <strong>···</strong> 按钮<br>
-            选择 <strong>"在浏览器中打开"</strong><br>
-            即可跳转到 App 查看详情
+            微信里无法直接打开 App<br>
+            请点击右上角 <strong>···</strong>，选择 <strong>"在浏览器中打开"</strong>
         </div>
         
         <div class="download-section">
@@ -397,17 +560,25 @@ def render_share_page(
     </div>
     
     <script>
-        var appSchemeUrl = '{app_scheme_url}';
+        var appSchemeUrl = {_js(app_scheme_url)};
         var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-        var appStoreUrl = '{APP_STORE_URL}';
-        var playStoreUrl = '{PLAY_STORE_URL}';
+        var appStoreUrl = {_js(APP_STORE_URL)};
+        var playStoreUrl = {_js(PLAY_STORE_URL)};
 
         function isWeChat() {{
             return navigator.userAgent.toLowerCase().indexOf('micromessenger') !== -1;
         }}
 
+        // 只在用户点击按钮时调用；页面加载时不做任何自动跳转
         function openApp() {{
-            if (isWeChat()) return;
+            if (isWeChat()) {{
+                var tip = document.getElementById('wechat-tip');
+                if (tip) {{
+                    tip.style.display = 'block';
+                    tip.scrollIntoView({{ behavior: 'smooth', block: 'center' }});
+                }}
+                return;
+            }}
 
             var start = Date.now();
 
@@ -425,15 +596,6 @@ def render_share_page(
                 }}
             }}, 1500);
         }}
-
-        if (isWeChat()) {{
-            document.addEventListener('DOMContentLoaded', function() {{
-                var btn = document.getElementById('open-app-btn');
-                if (btn) btn.style.display = 'none';
-                var tip = document.getElementById('wechat-tip');
-                if (tip) tip.style.display = 'block';
-            }});
-        }}
     </script>
 </body>
 </html>'''
@@ -441,19 +603,19 @@ def render_share_page(
     return html
 
 
-def render_not_found_page(page_type: str) -> str:
-    """渲染 404 页面"""
-    not_found_map = {"carpool": "拼车", "accommodation": "拼房", "news": "新闻"}
-    type_text = not_found_map.get(page_type, "相关")
-    
+def _render_message_page(heading: str, message: str) -> str:
+    """渲染只有一句话的提示页（不存在 / 已下线）。参数传原始文本，这里转义。"""
+    heading = _e(heading)
+    message = _e(message)
     return f'''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>信息不存在 - 逐风</title>
-    <meta property="og:title" content="信息不存在 - 逐风">
-    <meta property="og:description" content="该{type_text}信息已不存在或已被删除">
+    <title>{heading} - 逐风</title>
+    <meta name="robots" content="noindex">
+    <meta property="og:title" content="{heading} - 逐风">
+    <meta property="og:description" content="{message}">
     <meta property="og:image" content="{LOGO_URL}">
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
@@ -485,107 +647,120 @@ def render_not_found_page(page_type: str) -> str:
 </head>
 <body>
     <div class="container">
-        <div class="icon">😢</div>
-        <h1>信息不存在</h1>
-        <p>该{type_text}信息已不存在或已被删除</p>
+        <h1>{heading}</h1>
+        <p>{message}</p>
         <a href="https://steponsnow.com">返回首页</a>
     </div>
 </body>
 </html>'''
 
 
+def render_not_found_page(page_type: str) -> str:
+    """渲染 404 页面"""
+    not_found_map = {"carpool": "拼车", "accommodation": "拼房", "news": "新闻"}
+    type_text = not_found_map.get(page_type, "相关")
+    return _render_message_page("信息不存在", f"该{type_text}信息已不存在或已被删除")
+
+
+def render_offline_page(page_type: str) -> str:
+    """帖子被举报隐藏 / 已取消时的中性提示页，不透露任何帖子内容和下线原因。"""
+    return _render_message_page("该信息已下线", "这条信息已下线，暂时无法查看")
+
+
+_STATUS_MAP = {
+    'open': ('招募中', '#10B981'),
+    'full': ('已满员', '#6B7280'),
+    'cancelled': ('已取消', '#EF4444'),
+    'completed': ('已完成', '#6B7280'),
+}
+
+_CONTACT_FOOTNOTE = "想加入？在逐风 App 里私信发布者或直接报名。"
+
+
+def _parse_date(value):
+    return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+
+
+def _short_time(value) -> str:
+    """'07:30:00' → '07:30'"""
+    if not value:
+        return ''
+    text = str(value)
+    return text[:5] if len(text) >= 5 else text
+
+
 @share_bp.route('/share/carpool/<carpool_id>')
 def share_carpool(carpool_id: str):
     """拼车分享页面"""
+    if not is_valid_id(carpool_id):
+        return _html_response(render_not_found_page('carpool'), 404)
+
     try:
-        print(f"🔍 查询拼车信息: {carpool_id}")
-        print(f"🔑 SUPABASE_URL: {SUPABASE_URL}")
-        print(f"🔑 SUPABASE_SERVICE_KEY 已配置: {bool(SUPABASE_SERVICE_KEY)}")
-        
-        # 通过 Supabase REST API 获取拼车信息（先不关联查询用户信息）
         carpools = supabase_get(
             table='carpool_posts',
-            select='*',
+            select=CARPOOL_COLUMNS,
             filters={'id': f'eq.{carpool_id}'}
         )
         
-        print(f"📊 查询结果数量: {len(carpools) if carpools else 0}")
-        
         if not carpools:
-            print(f"❌ 未找到拼车信息: {carpool_id}")
-            return Response(
-                render_not_found_page('carpool'),
-                status=404,
-                mimetype='text/html; charset=utf-8'
-            )
+            return _html_response(render_not_found_page('carpool'), 404)
         
         carpool = carpools[0]
+
+        # 被举报隐藏 / 已取消：不展示任何内容
+        if is_offline(carpool):
+            return _html_response(render_offline_page('carpool'), 410)
         
-        # 获取雪场名称
-        resort_name = "雪场"
-        if carpool.get('resort_id'):
-            resorts = supabase_get(
-                table='resorts',
-                select='name',
-                filters={'id': f"eq.{carpool['resort_id']}"}
-            )
-            if resorts:
-                resort_name = resorts[0].get('name', '雪场')
+        resort_name = _lookup_resort_name(carpool.get('resort_id'))
         
         # 解析数据
-        departure_date = datetime.fromisoformat(carpool['departure_date'].replace('Z', '+00:00'))
-        date_str = departure_date.strftime('%m月%d日')
-        
-        departure_time = carpool.get('departure_time', '')
+        date_str = _parse_date(carpool['departure_date']).strftime('%m月%d日')
+        departure_time = _short_time(carpool.get('departure_time'))
         time_str = f" {departure_time}" if departure_time else ""
         
         # 状态
         status = carpool.get('status', 'open')
-        status_map = {
-            'open': ('招募中', '#10B981'),
-            'full': ('已满员', '#6B7280'),
-            'cancelled': ('已取消', '#EF4444'),
-            'completed': ('已完成', '#6B7280')
-        }
-        status_text, status_color = status_map.get(status, ('', '#6B7280'))
+        status_text, status_color = _STATUS_MAP.get(status, ('', '#6B7280'))
         
-        # 构建标题和描述
-        title = f"拼车去{resort_name} - {date_str}"
-        
-        departure = carpool.get('departure_location', '')
+        departure = carpool.get('departure_location') or ''
         destination = carpool.get('destination_location') or resort_name
-        seats = carpool.get('seats_available', 0)
+        seats = _int(carpool.get('seats_available'))
+        price_text = _price_text(carpool.get('price_per_seat'), carpool.get('currency'))
+
+        # 醒目的一行：还剩 N 座
+        if status == 'completed':
+            highlight, muted = '已结束', True
+        elif status == 'full' or seats <= 0:
+            highlight, muted = '已满员', True
+        else:
+            highlight, muted = f"还剩 {seats} 座", False
         
-        description = f"{departure} → {destination} | {date_str}{time_str} | 剩余{seats}个座位"
+        # 标题和描述（微信卡片预览用）
+        title = f"拼车去{resort_name} - {date_str}"
+        description = f"{departure} → {destination} | {date_str}{time_str} | {highlight}"
+        if price_text:
+            description += f" | {price_text}/座"
         
-        # 价格
-        price = carpool.get('price_per_seat')
-        currency = carpool.get('currency', 'USD')
-        currency_symbol = '$' if currency == 'USD' else 'C$'
-        
-        # 构建详情行（不使用emoji）
+        # 详情行（不使用emoji）
         detail_lines = [
             ('', f"路线: {departure} → {destination}"),
             ('', f"出发: {date_str}{time_str}"),
-            ('', f"剩余 {seats} 个座位"),
         ]
-        
-        if price:
-            detail_lines.append(('', f"价格: {currency_symbol}{int(price)}/座"))
-        
-        # 发布者（单独查询）
-        try:
-            user_id = carpool.get('user_id')
-            if user_id:
-                users = supabase_get(
-                    table='user_profiles',
-                    select='nickname',
-                    filters={'user_id': f'eq.{user_id}'}
+        if carpool.get('return_date'):
+            try:
+                detail_lines.append(
+                    ('', f"返程: {_parse_date(carpool['return_date']).strftime('%m月%d日')}")
                 )
-                if users and users[0].get('nickname'):
-                    detail_lines.append(('', f"发布者: {users[0]['nickname']}"))
-        except Exception as e:
-            print(f"⚠️ 获取用户信息失败: {e}")
+            except ValueError:
+                pass
+        seats_total = _int(carpool.get('seats_total'))
+        if seats_total > 0:
+            detail_lines.append(('', f"座位: 剩余 {seats} / 共 {seats_total}"))
+        detail_lines.append(('', f"费用: {price_text}/座" if price_text else "费用: 可商量"))
+        
+        nickname = _lookup_nickname(carpool.get('user_id'))
+        if nickname:
+            detail_lines.append(('', f"发布者: {nickname}"))
         
         html = render_share_page(
             page_type='carpool',
@@ -594,70 +769,51 @@ def share_carpool(carpool_id: str):
             description=description,
             detail_lines=detail_lines,
             status_text=status_text,
-            status_color=status_color
+            status_color=status_color,
+            highlight_text=highlight,
+            highlight_muted=muted,
+            footnote=_CONTACT_FOOTNOTE,
         )
         
-        return Response(html, mimetype='text/html; charset=utf-8')
+        return _html_response(html)
         
     except Exception as e:
-        print(f"❌ 获取拼车信息失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return Response(
-            render_not_found_page('carpool'),
-            status=500,
-            mimetype='text/html; charset=utf-8'
-        )
+        print(f"❌ 获取拼车信息失败: {type(e).__name__}: {e}")
+        return _html_response(render_not_found_page('carpool'), 500)
 
 
 @share_bp.route('/share/accommodation/<accommodation_id>')
 def share_accommodation(accommodation_id: str):
     """拼房分享页面"""
+    if not is_valid_id(accommodation_id):
+        return _html_response(render_not_found_page('accommodation'), 404)
+
     try:
-        print(f"🔍 查询拼房信息: {accommodation_id}")
-        
-        # 通过 Supabase REST API 获取拼房信息（先不关联查询用户信息）
         accommodations = supabase_get(
             table='accommodation_posts',
-            select='*',
+            select=ACCOMMODATION_COLUMNS,
             filters={'id': f'eq.{accommodation_id}'}
         )
         
-        print(f"📊 查询结果数量: {len(accommodations) if accommodations else 0}")
-        
         if not accommodations:
-            print(f"❌ 未找到拼房信息: {accommodation_id}")
-            return Response(
-                render_not_found_page('accommodation'),
-                status=404,
-                mimetype='text/html; charset=utf-8'
-            )
+            return _html_response(render_not_found_page('accommodation'), 404)
         
         accommodation = accommodations[0]
+
+        # 被举报隐藏 / 已取消：不展示任何内容
+        if is_offline(accommodation):
+            return _html_response(render_offline_page('accommodation'), 410)
         
-        # 获取雪场名称
-        resort_name = "雪场"
-        if accommodation.get('resort_id'):
-            resorts = supabase_get(
-                table='resorts',
-                select='name',
-                filters={'id': f"eq.{accommodation['resort_id']}"}
-            )
-            if resorts:
-                resort_name = resorts[0].get('name', '雪场')
+        resort_name = _lookup_resort_name(accommodation.get('resort_id'))
         
         # 解析数据
-        check_in_date = datetime.fromisoformat(accommodation['check_in_date'].replace('Z', '+00:00'))
-        check_in_str = check_in_date.strftime('%m月%d日')
-        
-        check_out_date = accommodation.get('check_out_date')
+        check_in_str = _parse_date(accommodation['check_in_date']).strftime('%m月%d日')
         date_range = check_in_str
-        if check_out_date:
-            check_out = datetime.fromisoformat(check_out_date.replace('Z', '+00:00'))
+        if accommodation.get('check_out_date'):
+            check_out = _parse_date(accommodation['check_out_date'])
             date_range = f"{check_in_str} - {check_out.strftime('%m月%d日')}"
         
         # 住宿类型
-        acc_type = accommodation.get('accommodation_type', 'other')
         type_map = {
             'hotel': '酒店',
             'hostel': '青旅',
@@ -665,61 +821,47 @@ def share_accommodation(accommodation_id: str):
             'house': '民宿',
             'other': '住宿'
         }
-        type_text = type_map.get(acc_type, '住宿')
+        type_text = type_map.get(accommodation.get('accommodation_type', 'other'), '住宿')
         
         # 状态
         status = accommodation.get('status', 'open')
-        status_map = {
-            'open': ('招募中', '#10B981'),
-            'full': ('已满员', '#6B7280'),
-            'cancelled': ('已取消', '#EF4444'),
-            'completed': ('已完成', '#6B7280')
-        }
-        status_text, status_color = status_map.get(status, ('', '#6B7280'))
+        status_text, status_color = _STATUS_MAP.get(status, ('', '#6B7280'))
         
-        # 构建标题和描述
-        title = f"拼房@{resort_name} - {check_in_str}"
+        beds = _int(accommodation.get('beds_available'))
+        acc_name = accommodation.get('accommodation_name') or ''
+        price_text = _price_text(accommodation.get('price_per_bed'), accommodation.get('currency'))
+
+        # 醒目的一行：还剩 N 个床位
+        if status == 'completed':
+            highlight, muted = '已结束', True
+        elif status == 'full' or beds <= 0:
+            highlight, muted = '已满员', True
+        else:
+            highlight, muted = f"还剩 {beds} 个床位", False
         
-        beds = accommodation.get('beds_available', 0)
-        acc_name = accommodation.get('accommodation_name', '')
-        
-        description = f"{type_text}"
-        if acc_name:
-            description += f" {acc_name}"
-        description += f" | {date_range} | 剩余{beds}床位"
-        
-        # 价格
-        price = accommodation.get('price_per_bed')
-        currency = accommodation.get('currency', 'USD')
-        currency_symbol = '$' if currency == 'USD' else 'C$'
-        
-        # 构建详情行（不使用emoji）
-        acc_info = f"{type_text}"
+        acc_info = type_text
         if acc_name:
             acc_info += f" - {acc_name}"
+
+        # 标题和描述（微信卡片预览用）
+        title = f"拼房@{resort_name} - {check_in_str}"
+        description = f"{acc_info} | {date_range} | {highlight}"
+        if price_text:
+            description += f" | {price_text}/床位"
         
+        # 详情行（不使用emoji）
         detail_lines = [
             ('', acc_info),
             ('', f"入住: {date_range}"),
-            ('', f"剩余 {beds} 个床位"),
         ]
+        beds_total = _int(accommodation.get('beds_total'))
+        if beds_total > 0:
+            detail_lines.append(('', f"床位: 剩余 {beds} / 共 {beds_total}"))
+        detail_lines.append(('', f"费用: {price_text}/床位" if price_text else "费用: 可商量"))
         
-        if price:
-            detail_lines.append(('', f"价格: {currency_symbol}{int(price)}/床位"))
-        
-        # 发布者（单独查询）
-        try:
-            user_id = accommodation.get('user_id')
-            if user_id:
-                users = supabase_get(
-                    table='user_profiles',
-                    select='nickname',
-                    filters={'user_id': f'eq.{user_id}'}
-                )
-                if users and users[0].get('nickname'):
-                    detail_lines.append(('', f"发布者: {users[0]['nickname']}"))
-        except Exception as e:
-            print(f"⚠️ 获取用户信息失败: {e}")
+        nickname = _lookup_nickname(accommodation.get('user_id'))
+        if nickname:
+            detail_lines.append(('', f"发布者: {nickname}"))
         
         html = render_share_page(
             page_type='accommodation',
@@ -728,25 +870,25 @@ def share_accommodation(accommodation_id: str):
             description=description,
             detail_lines=detail_lines,
             status_text=status_text,
-            status_color=status_color
+            status_color=status_color,
+            highlight_text=highlight,
+            highlight_muted=muted,
+            footnote=_CONTACT_FOOTNOTE,
         )
         
-        return Response(html, mimetype='text/html; charset=utf-8')
+        return _html_response(html)
         
     except Exception as e:
-        print(f"❌ 获取拼房信息失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return Response(
-            render_not_found_page('accommodation'),
-            status=500,
-            mimetype='text/html; charset=utf-8'
-        )
+        print(f"❌ 获取拼房信息失败: {type(e).__name__}: {e}")
+        return _html_response(render_not_found_page('accommodation'), 500)
 
 
 @share_bp.route('/share/news/<news_id>')
 def share_news(news_id: str):
     """新闻分享页面"""
+    if not is_valid_id(news_id):
+        return _html_response(render_not_found_page('news'), 404)
+
     try:
         news_list = supabase_get(
             table='resort_news',
@@ -755,11 +897,7 @@ def share_news(news_id: str):
         )
 
         if not news_list:
-            return Response(
-                render_not_found_page('news'),
-                status=404,
-                mimetype='text/html; charset=utf-8'
-            )
+            return _html_response(render_not_found_page('news'), 404)
 
         news = news_list[0]
 
@@ -777,8 +915,8 @@ def share_news(news_id: str):
             except Exception:
                 pass
 
-        news_title = news.get('title', '')
-        content = news.get('content', '')
+        news_title = news.get('title') or ''
+        content = news.get('content') or ''
 
         title = f"{resort_name} - {news_title}" if resort_name else news_title
         description = content[:150].replace('\n', ' ')
@@ -795,14 +933,53 @@ def share_news(news_id: str):
             type_label=resort_name or '',
         )
 
-        return Response(html, mimetype='text/html; charset=utf-8')
+        return _html_response(html)
 
     except Exception as e:
-        print(f"获取新闻信息失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return Response(
-            render_not_found_page('news'),
-            status=500,
-            mimetype='text/html; charset=utf-8'
-        )
+        print(f"获取新闻信息失败: {type(e).__name__}: {e}")
+        return _html_response(render_not_found_page('news'), 500)
+
+
+# ---------------------------------------------------------------------------
+# Universal Links (iOS) / App Links (Android) 的域名校验文件。
+#
+# 系统只认「链接所在域名」上的校验文件。分享链接在 api 域名上，所以这里也提供一份
+# （steponsnow.com 上的那份在 website 仓库的 .well-known/ 里）。
+# 是否真的能被访问到取决于 API Gateway / CloudFront 是否把 /.well-known/* 转给这个服务。
+# ---------------------------------------------------------------------------
+
+@share_bp.route('/.well-known/apple-app-site-association')
+def apple_app_site_association():
+    return jsonify({
+        "applinks": {
+            "apps": [],
+            "details": [
+                {
+                    "appID": IOS_APP_ID,
+                    "paths": [
+                        "/share/carpool/*",
+                        "/share/accommodation/*",
+                        "/share/news/*",
+                    ],
+                }
+            ],
+        }
+    })
+
+
+@share_bp.route('/.well-known/assetlinks.json')
+def android_asset_links():
+    fingerprints = [f.strip() for f in ANDROID_CERT_SHA256.split(',') if f.strip()]
+    if not fingerprints:
+        # 还没配置签名指纹：宁可 404，也不要发一份占位内容出去
+        return jsonify({"error": "not configured"}), 404
+    return jsonify([
+        {
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": ANDROID_PACKAGE,
+                "sha256_cert_fingerprints": fingerprints,
+            },
+        }
+    ])
