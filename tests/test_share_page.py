@@ -68,7 +68,7 @@ calls = []
 code, html = get(f'/share/carpool/{CID}', {**BASE, 'carpool_posts': [carpool()]}, calls)
 assert code == 200, code
 assert '<div class="highlight">还剩 2 座</div>' in html
-assert 'Vancouver → Whistler' in html and '12月20日 07:30' in html
+assert 'Vancouver → Whistler' in html and '2026年12月20日 07:30' in html
 assert 'C$30/座' in html and '发布者: 小雪' in html
 assert f'<meta property="og:url" content="https://api.steponsnow.com/share/carpool/{CID}">' in html
 assert 'steponsnow.com/share/carpool' not in html.replace('api.steponsnow.com', '')

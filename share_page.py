@@ -95,6 +95,11 @@ def is_valid_uuid(item_id: str) -> bool:
     return bool(item_id) and bool(_UUID_RE.match(item_id))
 
 
+def _cn_date(d) -> str:
+    """拼车 / 拼房日期：带年份，例如 2026年12月6日"""
+    return f'{d.year}年{d.month}月{d.day}日'
+
+
 def is_offline(post: dict) -> bool:
     """帖子是否不该再对外展示：被举报隐藏，或发布者已取消。"""
     return bool(post.get('is_reported')) or post.get('status') == 'cancelled'
@@ -720,7 +725,7 @@ def share_carpool(carpool_id: str):
         resort_name = _lookup_resort_name(carpool.get('resort_id'))
         
         # 解析数据
-        date_str = _parse_date(carpool['departure_date']).strftime('%m月%d日')
+        date_str = _cn_date(_parse_date(carpool['departure_date']))
         departure_time = _short_time(carpool.get('departure_time'))
         time_str = f" {departure_time}" if departure_time else ""
         
@@ -755,7 +760,7 @@ def share_carpool(carpool_id: str):
         if carpool.get('return_date'):
             try:
                 detail_lines.append(
-                    ('', f"返程: {_parse_date(carpool['return_date']).strftime('%m月%d日')}")
+                    ('', f"返程: {_cn_date(_parse_date(carpool['return_date']))}")
                 )
             except ValueError:
                 pass
@@ -813,11 +818,11 @@ def share_accommodation(accommodation_id: str):
         resort_name = _lookup_resort_name(accommodation.get('resort_id'))
         
         # 解析数据
-        check_in_str = _parse_date(accommodation['check_in_date']).strftime('%m月%d日')
+        check_in_str = _cn_date(_parse_date(accommodation['check_in_date']))
         date_range = check_in_str
         if accommodation.get('check_out_date'):
             check_out = _parse_date(accommodation['check_out_date'])
-            date_range = f"{check_in_str} - {check_out.strftime('%m月%d日')}"
+            date_range = f"{check_in_str} - {_cn_date(check_out)}"
         
         # 住宿类型
         type_map = {
